@@ -1,0 +1,10 @@
+torch
+torchvision
+ultralytics
+opencv-python-headless
+streamlit
+numpy
+pandas
+pytest
+imageio-ffmpeg
+lap>=0.5.12

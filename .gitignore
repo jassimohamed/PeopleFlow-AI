@@ -1,0 +1,32 @@
+# Virtual environment
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# AI model weights
+*.pt
+*.onnx
+*_openvino_model/
+
+# Private videos and generated outputs
+videos/
+outputs/
+*.mp4
+*.avi
+*.mov
+
+# Credentials
+.env
+.streamlit/secrets.toml
+
+# IDE settings
+.vscode/
+.idea/
+
+# Temporary files
+*.tmp
+*.log

@@ -1,0 +1,1328 @@
+﻿
+========== src/counter.py ==========
+
+import math
+from dataclasses import dataclass
+
+
+@dataclass
+class TrackState:
+    stable_side: int
+    stable_point: tuple
+    last_seen: int
+    smoothed_point: tuple
+    observations: int = 1
+    pending_side: int = 0
+    pending_frames: int = 0
+    crossing_valid: bool = False
+
+
+class BidirectionalCounter:
+
+    def __init__(
+        self,
+        line_start,
+        line_end,
+        entry_direction="negative_to_positive",
+        tolerance=15,
+        max_missing_frames=30,
+        confirmation_frames=1,
+        smoothing_alpha=1.0,
+        min_track_age=1
+    ):
+        self.line_start = line_start
+        self.line_end = line_end
+        self.entry_direction = entry_direction
+        self.tolerance = tolerance
+        self.max_missing_frames = max_missing_frames
+        self.confirmation_frames = confirmation_frames
+        self.smoothing_alpha = smoothing_alpha
+        self.min_track_age = min_track_age
+
+        self.dx = line_end[0] - line_start[0]
+        self.dy = line_end[1] - line_start[1]
+
+        self.line_length = math.hypot(
+            self.dx, self.dy
+        )
+
+        if self.line_length == 0:
+            raise ValueError("Invalid counting line")
+
+        if entry_direction not in (
+            "negative_to_positive",
+            "positive_to_negative"
+        ):
+            raise ValueError("Invalid entry direction")
+
+        if (
+            tolerance < 0
+            or max_missing_frames < 1
+            or confirmation_frames < 1
+            or min_track_age < 1
+            or not 0 < smoothing_alpha <= 1
+        ):
+            raise ValueError("Invalid counter settings")
+
+        self.reset()
+
+    def reset(self):
+        self.in_count = 0
+        self.out_count = 0
+        self.track_states = {}
+        self.events = []
+
+    def signed_distance(self, point):
+        px, py = point
+        ax, ay = self.line_start
+
+        return (
+            self.dx * (py - ay)
+            - self.dy * (px - ax)
+        ) / self.line_length
+
+    def get_side(self, point):
+        distance = self.signed_distance(point)
+
+        if distance > self.tolerance:
+            return 1
+
+        if distance < -self.tolerance:
+            return -1
+
+        return 0
+
+    def crosses_boundary(self, previous, current):
+        d1 = self.signed_distance(previous)
+        d2 = self.signed_distance(current)
+
+        if d1 * d2 >= 0:
+            return False
+
+        ratio = d1 / (d1 - d2)
+
+        ix = previous[0] + ratio * (
+            current[0] - previous[0]
+        )
+
+        iy = previous[1] + ratio * (
+            current[1] - previous[1]
+        )
+
+        ax, ay = self.line_start
+
+        projection = (
+            (ix - ax) * self.dx
+            + (iy - ay) * self.dy
+        ) / self.line_length ** 2
+
+        return 0 <= projection <= 1
+
+    def clear_pending(self, state):
+        state.pending_side = 0
+        state.pending_frames = 0
+        state.crossing_valid = False
+
+    def update(
+        self,
+        track_id,
+        point,
+        frame_index,
+        timestamp=0.0
+    ):
+        state = self.track_states.get(track_id)
+
+        if state is not None:
+            if (
+                frame_index - state.last_seen
+                > self.max_missing_frames
+            ):
+                del self.track_states[track_id]
+                state = None
+
+        if state is None:
+            self.track_states[track_id] = TrackState(
+                stable_side=self.get_side(point),
+                stable_point=point,
+                smoothed_point=point,
+                last_seen=frame_index
+            )
+
+            return None
+
+        if frame_index - state.last_seen > 1:
+            self.clear_pending(state)
+
+        state.last_seen = frame_index
+        state.observations += 1
+
+        alpha = self.smoothing_alpha
+
+        previous_x, previous_y = state.smoothed_point
+
+        smoothed_point = (
+            alpha * point[0]
+            + (1 - alpha) * previous_x,
+
+            alpha * point[1]
+            + (1 - alpha) * previous_y
+        )
+
+        state.smoothed_point = smoothed_point
+
+        side = self.get_side(smoothed_point)
+
+        # Wait until the track becomes established.
+        if state.observations < self.min_track_age:
+            if side != 0:
+                state.stable_side = side
+                state.stable_point = smoothed_point
+
+            self.clear_pending(state)
+            return None
+
+        # Inside the tolerance zone.
+        if side == 0:
+            self.clear_pending(state)
+            return None
+
+        # Establish initial side.
+        if state.stable_side == 0:
+            state.stable_side = side
+            state.stable_point = smoothed_point
+            return None
+
+        # Still on the original side.
+        if side == state.stable_side:
+            state.stable_point = smoothed_point
+            self.clear_pending(state)
+            return None
+
+        # First observation on opposite side.
+        if state.pending_side != side:
+            state.pending_side = side
+            state.pending_frames = 1
+
+            state.crossing_valid = (
+                self.crosses_boundary(
+                    state.stable_point,
+                    smoothed_point
+                )
+            )
+
+        else:
+            state.pending_frames += 1
+
+        # Wait for consecutive confirmation.
+        if (
+            state.pending_frames
+            < self.confirmation_frames
+        ):
+            return None
+
+        previous_side = state.stable_side
+        valid = state.crossing_valid
+
+        state.stable_side = side
+        state.stable_point = smoothed_point
+
+        self.clear_pending(state)
+
+        if not valid:
+            return None
+
+        movement = (
+            "negative_to_positive"
+            if previous_side == -1 and side == 1
+            else "positive_to_negative"
+        )
+
+        if movement == self.entry_direction:
+            direction = "IN"
+            self.in_count += 1
+
+        else:
+            direction = "OUT"
+            self.out_count += 1
+
+        event = {
+            "track_id": track_id,
+            "direction": direction,
+            "frame": frame_index,
+            "timestamp": round(timestamp, 3),
+            "in_count": self.in_count,
+            "out_count": self.out_count
+        }
+
+        self.events.append(event)
+
+        return event
+
+    def cleanup(self, frame_index):
+        expired = [
+            track_id
+            for track_id, state
+            in self.track_states.items()
+            if frame_index - state.last_seen
+            > self.max_missing_frames
+        ]
+
+        for track_id in expired:
+            del self.track_states[track_id]
+
+    def get_counts(self):
+        return {
+            "in": self.in_count,
+            "out": self.out_count,
+            "total": self.in_count + self.out_count
+        }
+
+========== src/tracker.py ==========
+
+from pathlib import Path
+
+from src.detector import PersonDetector
+
+
+class PersonTracker(PersonDetector):
+
+    def __init__(
+        self,
+        model_path="yolo11n.pt",
+        confidence=0.25,
+        image_size=640
+    ):
+
+        super().__init__(
+            model_path=model_path,
+            confidence=confidence,
+            image_size=image_size
+        )
+
+        self.tracker_config = str(
+            Path(__file__).resolve().parent.parent
+            / "configs"
+            / "botsort_custom.yaml"
+        )
+
+    def track(self, frame):
+
+        result = self.model.track(
+            source=frame,
+            persist=True,
+            tracker=self.tracker_config,
+            classes=[0],
+            conf=self.confidence,
+            imgsz=self.image_size,
+            device=self.device,
+            verbose=False
+        )[0]
+
+        tracks = []
+
+        if result.boxes is None:
+            return tracks
+
+        if result.boxes.id is None:
+            return tracks
+
+        boxes = result.boxes.xyxy.cpu().numpy()
+
+        ids = result.boxes.id.int().cpu().tolist()
+
+        scores = result.boxes.conf.cpu().tolist()
+
+        for box, track_id, score in zip(
+            boxes, ids, scores
+        ):
+
+            x1, y1, x2, y2 = map(int, box)
+
+            center_x = (x1 + x2) // 2
+
+            center_y = (y1 + y2) // 2
+
+            tracks.append({
+
+                "track_id": track_id,
+
+                "bbox": (
+                    x1, y1, x2, y2
+                ),
+
+                "confidence": float(score),
+
+                "center": (
+                    center_x,
+                    center_y
+                ),
+
+                "foot_point": (
+                    center_x,
+                    y2
+                )
+            })
+
+        return tracks
+
+========== src/video_processor.py ==========
+
+import cv2
+import time
+from pathlib import Path
+
+from src.tracker import PersonTracker
+from src.counter import BidirectionalCounter
+from src.annotator import VideoAnnotator
+
+
+class VideoProcessor:
+
+    def __init__(
+        self,
+        confidence=0.25,
+        image_size=640
+    ):
+        self.confidence = confidence
+        self.image_size = image_size
+
+    def process(
+        self,
+        input_path,
+        output_path,
+        line_start,
+        line_end,
+        entry_direction="negative_to_positive",
+        tolerance=15,
+        anchor="foot_point",
+        progress_callback=None,
+        preview=False
+    ):
+        if anchor not in ("foot_point", "center"):
+            raise ValueError("Invalid tracking anchor")
+
+        # Initialize person tracker
+        tracker = PersonTracker(
+            confidence=self.confidence,
+            image_size=self.image_size
+        )
+
+        # Initialize improved counting engine
+        counter = BidirectionalCounter(
+            line_start=line_start,
+            line_end=line_end,
+            entry_direction=entry_direction,
+            tolerance=tolerance,
+            confirmation_frames=3,
+            smoothing_alpha=0.4,
+            min_track_age=5
+        )
+
+        # Initialize annotation engine
+        annotator = VideoAnnotator()
+
+        # Open input video
+        cap = cv2.VideoCapture(str(input_path))
+
+        if not cap.isOpened():
+            cap.release()
+            raise RuntimeError("Unable to open input video")
+
+        # Extract video metadata
+        fps = cap.get(cv2.CAP_PROP_FPS)
+
+        width = int(
+            cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+        )
+
+        height = int(
+            cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+        )
+
+        total_frames = int(
+            cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        )
+
+        if fps <= 0 or width <= 0 or height <= 0:
+            cap.release()
+            raise ValueError("Invalid video metadata")
+
+        # Create output directory
+        Path(output_path).parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        # Initialize video writer
+        writer = cv2.VideoWriter(
+            str(output_path),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps,
+            (width, height)
+        )
+
+        if not writer.isOpened():
+            cap.release()
+            writer.release()
+            raise RuntimeError("Unable to create output video")
+
+        frame_index = 0
+        start_time = time.perf_counter()
+        cancelled = False
+
+        try:
+            while True:
+
+                # Read next video frame
+                success, frame = cap.read()
+
+                if not success:
+                    break
+
+                frame_index += 1
+
+                timestamp = (
+                    frame_index - 1
+                ) / fps
+
+                # Detect and track people
+                tracks = tracker.track(frame)
+
+                # Update counting engine
+                for person in tracks:
+                    counter.update(
+                        track_id=person["track_id"],
+                        point=person[anchor],
+                        frame_index=frame_index,
+                        timestamp=timestamp
+                    )
+
+                # Remove expired tracking states
+                counter.cleanup(frame_index)
+
+                # Use the actual smoothed counting point
+                for person in tracks:
+
+                    state = counter.track_states.get(
+                        person["track_id"]
+                    )
+
+                    if state is not None:
+                        person["counting_point"] = tuple(
+                            map(int, state.smoothed_point)
+                        )
+
+                    else:
+                        person["counting_point"] = (
+                            person[anchor]
+                        )
+
+                # Draw tracking and counting annotations
+                annotated = annotator.annotate(
+                    frame,
+                    tracks,
+                    counter
+                )
+
+                # Save annotated frame
+                writer.write(annotated)
+
+                # Calculate processing performance
+                elapsed = (
+                    time.perf_counter() - start_time
+                )
+
+                processing_fps = (
+                    frame_index / max(elapsed, 0.001)
+                )
+
+                # Send progress to web application
+                if progress_callback:
+                    progress_callback({
+                        "processed": frame_index,
+
+                        "total": total_frames,
+
+                        "progress": min(
+                            frame_index / max(total_frames, 1),
+                            1.0
+                        ),
+
+                        "fps": processing_fps,
+
+                        "elapsed": elapsed,
+
+                        "eta": max(
+                            total_frames - frame_index,
+                            0
+                        ) / max(processing_fps, 0.001),
+
+                        "counts": counter.get_counts()
+                    })
+
+                # Display local preview
+                if preview:
+                    cv2.imshow(
+                        "PeopleFlow AI",
+                        annotated
+                    )
+
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        cancelled = True
+                        break
+
+        finally:
+
+            # Release video resources
+            cap.release()
+            writer.release()
+
+            if preview:
+                cv2.destroyAllWindows()
+
+        # Calculate final processing time
+        elapsed = time.perf_counter() - start_time
+
+        if frame_index == 0:
+            raise RuntimeError("No video frames processed")
+
+        # Return final processing report
+        return {
+            "counts": counter.get_counts(),
+
+            "events": counter.events,
+
+            "processing_time": round(
+                elapsed, 2
+            ),
+
+            "processing_fps": round(
+                frame_index / max(elapsed, 0.001),
+                2
+            ),
+
+            "frames_processed": frame_index,
+
+            "total_frames": total_frames,
+
+            "video_fps": fps,
+
+            "resolution": f"{width}x{height}",
+
+            "device": tracker.get_device(),
+
+            "output_path": str(output_path),
+
+            "cancelled": cancelled
+        }
+
+========== src/annotator.py ==========
+
+import cv2
+import numpy as np
+
+from collections import defaultdict, deque
+
+
+class VideoAnnotator:
+
+    def __init__(self, trail_length=25):
+
+        self.trails = defaultdict(
+            lambda: deque(maxlen=trail_length)
+        )
+
+    def draw_boundary(self, frame, counter):
+
+        a = np.array(
+            counter.line_start,
+            dtype=float
+        )
+
+        b = np.array(
+            counter.line_end,
+            dtype=float
+        )
+
+        normal = np.array([
+            -counter.dy,
+            counter.dx
+        ]) / counter.line_length
+
+        offset = normal * counter.tolerance
+
+        # Create tolerance zone
+        polygon = np.array([
+            a + offset,
+            b + offset,
+            b - offset,
+            a - offset
+        ], dtype=np.int32)
+
+        overlay = frame.copy()
+
+        cv2.fillPoly(
+            overlay,
+            [polygon],
+            (0, 200, 255)
+        )
+
+        cv2.addWeighted(
+            overlay,
+            0.18,
+            frame,
+            0.82,
+            0,
+            frame
+        )
+
+        # Draw main counting boundary
+        cv2.line(
+            frame,
+            tuple(a.astype(int)),
+            tuple(b.astype(int)),
+            (0, 220, 255),
+            2,
+            cv2.LINE_AA
+        )
+
+        # Draw tolerance zone edges
+        cv2.line(
+            frame,
+            tuple((a + offset).astype(int)),
+            tuple((b + offset).astype(int)),
+            (0, 160, 255),
+            1,
+            cv2.LINE_AA
+        )
+
+        cv2.line(
+            frame,
+            tuple((a - offset).astype(int)),
+            tuple((b - offset).astype(int)),
+            (0, 160, 255),
+            1,
+            cv2.LINE_AA
+        )
+
+        midpoint = (a + b) / 2
+
+        # Determine entry direction
+        if counter.entry_direction == "positive_to_negative":
+            normal = -normal
+
+        arrow_start = midpoint - normal * 35
+        arrow_end = midpoint + normal * 35
+
+        # Draw entry direction arrow
+        cv2.arrowedLine(
+            frame,
+            tuple(arrow_start.astype(int)),
+            tuple(arrow_end.astype(int)),
+            (80, 255, 100),
+            3,
+            tipLength=0.25
+        )
+
+        cv2.putText(
+            frame,
+            "IN",
+            tuple((arrow_end + 8).astype(int)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (80, 255, 100),
+            2
+        )
+
+    def draw_tracks(self, frame, tracks):
+
+        for person in tracks:
+
+            track_id = person["track_id"]
+
+            x1, y1, x2, y2 = person["bbox"]
+
+            # Actual smoothed counting point
+            point = person.get(
+                "counting_point",
+                person["foot_point"]
+            )
+
+            confidence = person["confidence"]
+
+            # Generate individual tracking color
+            color = (
+                80 + (track_id * 37) % 175,
+                80 + (track_id * 67) % 175,
+                80 + (track_id * 97) % 175
+            )
+
+            # Update movement history
+            self.trails[track_id].append(point)
+
+            # Draw movement trail
+            if len(self.trails[track_id]) > 1:
+
+                points = np.array(
+                    self.trails[track_id],
+                    dtype=np.int32
+                )
+
+                cv2.polylines(
+                    frame,
+                    [points],
+                    False,
+                    color,
+                    2,
+                    cv2.LINE_AA
+                )
+
+            # Draw person bounding box
+            cv2.rectangle(
+                frame,
+                (x1, y1),
+                (x2, y2),
+                color,
+                2
+            )
+
+            # Create tracking label
+            label = f"ID {track_id} | {confidence:.0%}"
+
+            (tw, th), _ = cv2.getTextSize(
+                label,
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                1
+            )
+
+            label_y = max(th + 8, y1)
+
+            # Draw label background
+            cv2.rectangle(
+                frame,
+                (x1, label_y - th - 8),
+                (x1 + tw + 8, label_y),
+                color,
+                -1
+            )
+
+            # Draw tracking label
+            cv2.putText(
+                frame,
+                label,
+                (x1 + 4, label_y - 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (15, 15, 15),
+                1,
+                cv2.LINE_AA
+            )
+
+            # Draw actual counting point
+            cv2.circle(
+                frame,
+                point,
+                5,
+                (0, 255, 255),
+                -1
+            )
+
+    def draw_dashboard(
+        self,
+        frame,
+        counter,
+        active_people
+    ):
+
+        overlay = frame.copy()
+
+        # Dashboard background
+        cv2.rectangle(
+            overlay,
+            (10, 10),
+            (310, 115),
+            (15, 20, 30),
+            -1
+        )
+
+        cv2.addWeighted(
+            overlay,
+            0.85,
+            frame,
+            0.15,
+            0,
+            frame
+        )
+
+        font = cv2.FONT_HERSHEY_SIMPLEX
+
+        # Application name
+        cv2.putText(
+            frame,
+            "PEOPLEFLOW AI",
+            (22, 34),
+            font,
+            0.6,
+            (255, 255, 255),
+            2
+        )
+
+        # IN count
+        cv2.putText(
+            frame,
+            f"IN: {counter.in_count}",
+            (22, 67),
+            font,
+            0.8,
+            (80, 255, 100),
+            2
+        )
+
+        # OUT count
+        cv2.putText(
+            frame,
+            f"OUT: {counter.out_count}",
+            (155, 67),
+            font,
+            0.8,
+            (255, 180, 70),
+            2
+        )
+
+        # Active tracked people
+        cv2.putText(
+            frame,
+            f"Active tracks: {active_people}",
+            (22, 98),
+            font,
+            0.5,
+            (210, 210, 210),
+            1
+        )
+
+    def annotate(self, frame, tracks, counter):
+
+        self.draw_boundary(
+            frame,
+            counter
+        )
+
+        self.draw_tracks(
+            frame,
+            tracks
+        )
+
+        self.draw_dashboard(
+            frame,
+            counter,
+            len(tracks)
+        )
+
+        return frame
+
+========== test_pipeline.py ==========
+
+import cv2
+import json
+import pandas as pd
+
+from pathlib import Path
+from src.video_processor import VideoProcessor
+
+
+# ==========================================
+# VIDEO CONFIGURATION
+# ==========================================
+
+VIDEO_PATH = Path("videos/test3.mp4")
+
+OUTPUT_PATH = Path(
+    f"outputs/{VIDEO_PATH.stem}_annotated.mp4"
+)
+
+EVENT_LOG_PATH = Path(
+    f"outputs/{VIDEO_PATH.stem}_events.csv"
+)
+
+
+# ==========================================
+# COUNTING CONFIGURATION
+# ==========================================
+
+LINE_START = (220, 450)
+LINE_END = (1140, 450)
+
+ENTRY_DIRECTION = "positive_to_negative"
+
+TOLERANCE = 15
+
+ANCHOR = "foot_point"
+
+CONFIDENCE = 0.25
+
+IMAGE_SIZE = 640
+
+
+def main():
+
+    if not VIDEO_PATH.exists():
+        raise FileNotFoundError(
+            f"Video not found: {VIDEO_PATH}"
+        )
+
+    OUTPUT_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    cap = cv2.VideoCapture(str(VIDEO_PATH))
+
+    if not cap.isOpened():
+        cap.release()
+        raise RuntimeError("Unable to open video")
+
+    width = int(
+        cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+    )
+
+    height = int(
+        cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+    )
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+
+    total_frames = int(
+        cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    )
+
+    cap.release()
+
+    if fps <= 0 or width <= 0 or height <= 0:
+        raise ValueError("Invalid video metadata")
+
+    for x, y in (LINE_START, LINE_END):
+        if not (0 <= x < width and 0 <= y < height):
+            raise ValueError(
+                "Counting line is outside the video"
+            )
+
+    print("Starting PeopleFlow AI...")
+
+    print(f"Video: {VIDEO_PATH.name}")
+
+    print(f"Video resolution: {width}x{height}")
+
+    print(
+        f"Video duration: {total_frames / fps:.2f} seconds"
+    )
+
+    print(
+        f"Counting line: {LINE_START} -> {LINE_END}"
+    )
+
+    print(f"Entry direction: {ENTRY_DIRECTION}")
+
+    print("Press Q to stop processing.")
+
+    processor = VideoProcessor(
+        confidence=CONFIDENCE,
+        image_size=IMAGE_SIZE
+    )
+
+    report = processor.process(
+        input_path=str(VIDEO_PATH),
+        output_path=str(OUTPUT_PATH),
+        line_start=LINE_START,
+        line_end=LINE_END,
+        entry_direction=ENTRY_DIRECTION,
+        tolerance=TOLERANCE,
+        anchor=ANCHOR,
+        preview=True
+    )
+
+    print("\n========== FINAL REPORT ==========")
+
+    print(
+        json.dumps(report, indent=4)
+    )
+
+    # Export crossing events
+    columns = [
+        "track_id",
+        "direction",
+        "frame",
+        "timestamp",
+        "in_count",
+        "out_count"
+    ]
+
+    events_df = pd.DataFrame(
+        report["events"],
+        columns=columns
+    )
+
+    events_df.to_csv(
+        EVENT_LOG_PATH,
+        index=False
+    )
+
+    print(f"\nAnnotated video saved: {OUTPUT_PATH}")
+
+    print(f"Event log saved: {EVENT_LOG_PATH}")
+
+
+if __name__ == "__main__":
+    main()
+
+========== tests/test_counter.py ==========
+
+import pytest
+
+from src.counter import BidirectionalCounter
+
+
+@pytest.fixture
+def counter():
+    return BidirectionalCounter(
+        line_start=(0, 100),
+        line_end=(500, 100),
+        entry_direction="negative_to_positive",
+        tolerance=10
+    )
+
+
+# 1. Test entry
+def test_entry(counter):
+    counter.update(1, (250, 70), 1)
+    counter.update(1, (250, 100), 2)
+    counter.update(1, (250, 130), 3)
+
+    assert counter.in_count == 1
+    assert counter.out_count == 0
+
+
+# 2. Test exit
+def test_exit(counter):
+    counter.update(1, (250, 130), 1)
+    counter.update(1, (250, 100), 2)
+    counter.update(1, (250, 70), 3)
+
+    assert counter.in_count == 0
+    assert counter.out_count == 1
+
+
+# 3. Test person turning back
+def test_turn_back(counter):
+    counter.update(1, (250, 70), 1)
+    counter.update(1, (250, 100), 2)
+    counter.update(1, (250, 70), 3)
+
+    assert counter.get_counts()["total"] == 0
+
+
+# 4. Test movement near the boundary
+def test_boundary_jitter(counter):
+    positions = [70, 95, 103, 98, 105, 99, 70]
+
+    for frame, y in enumerate(positions):
+        counter.update(1, (250, y), frame)
+
+    assert counter.get_counts()["total"] == 0
+
+
+# 5. Test fast crossing
+def test_fast_crossing(counter):
+    counter.update(1, (250, 50), 1)
+    counter.update(1, (250, 150), 2)
+
+    assert counter.in_count == 1
+
+
+# 6. Test same person entering and exiting
+def test_same_person_enters_and_exits(counter):
+    counter.update(1, (250, 70), 1)
+    counter.update(1, (250, 130), 2)
+    counter.update(1, (250, 70), 3)
+
+    assert counter.in_count == 1
+    assert counter.out_count == 1
+
+
+# 7. Test multiple people
+def test_multiple_people(counter):
+    counter.update(1, (150, 70), 1)
+    counter.update(2, (350, 70), 1)
+
+    counter.update(1, (150, 130), 2)
+    counter.update(2, (350, 130), 2)
+
+    assert counter.in_count == 2
+
+
+# 8. Test people moving in opposite directions
+def test_opposite_directions(counter):
+    counter.update(1, (150, 70), 1)
+    counter.update(2, (350, 130), 1)
+
+    counter.update(1, (150, 130), 2)
+    counter.update(2, (350, 70), 2)
+
+    assert counter.in_count == 1
+    assert counter.out_count == 1
+
+
+# 9. Test crossing outside the counting boundary
+def test_outside_boundary(counter):
+    counter.update(1, (600, 70), 1)
+    counter.update(1, (600, 130), 2)
+
+    assert counter.get_counts()["total"] == 0
+
+
+# 10. Test temporary disappearance
+def test_temporary_disappearance(counter):
+    counter.update(1, (250, 70), 1)
+    counter.update(1, (250, 130), 15)
+    counter.update(1, (250, 140), 16)
+
+    assert counter.in_count == 1
+
+
+# 11. Test expired tracking ID
+def test_expired_track(counter):
+    counter.update(1, (250, 70), 1)
+    counter.update(1, (250, 130), 100)
+
+    assert counter.get_counts()["total"] == 0
+
+
+# 12. Test person starting inside tolerance zone
+def test_starts_inside_zone(counter):
+    counter.update(1, (250, 100), 1)
+    counter.update(1, (250, 130), 2)
+
+    assert counter.get_counts()["total"] == 0
+
+
+# 13. Test resetting the counter
+def test_reset(counter):
+    counter.update(1, (250, 70), 1)
+    counter.update(1, (250, 130), 2)
+
+    counter.reset()
+
+    assert counter.get_counts()["total"] == 0
+    assert len(counter.events) == 0
+    assert len(counter.track_states) == 0
+
+
+# 14. Test reversed entry direction
+def test_reversed_entry_direction():
+    counter = BidirectionalCounter(
+        (0, 100),
+        (500, 100),
+        entry_direction="positive_to_negative",
+        tolerance=10
+    )
+
+    counter.update(1, (250, 130), 1)
+    counter.update(1, (250, 70), 2)
+
+    assert counter.in_count == 1
+
+
+# ==========================================
+# NEW ACCURACY IMPROVEMENT TESTS
+# ==========================================
+
+
+# 15. Test multi-frame crossing confirmation
+def test_crossing_confirmation():
+    counter = BidirectionalCounter(
+        (0, 100),
+        (500, 100),
+        tolerance=10,
+        confirmation_frames=3
+    )
+
+    counter.update(1, (250, 70), 1)
+    counter.update(1, (250, 130), 2)
+
+    assert counter.in_count == 0
+
+    counter.update(1, (250, 135), 3)
+
+    assert counter.in_count == 0
+
+    counter.update(1, (250, 140), 4)
+
+    assert counter.in_count == 1
+
+
+# 16. Test rejection of temporary position jumps
+def test_reject_temporary_position_jump():
+    counter = BidirectionalCounter(
+        (0, 100),
+        (500, 100),
+        tolerance=10,
+        confirmation_frames=3
+    )
+
+    counter.update(1, (250, 70), 1)
+    counter.update(1, (250, 130), 2)
+    counter.update(1, (250, 70), 3)
+
+    assert counter.get_counts()["total"] == 0
+
+
+# 17. Test missing frames during confirmation
+def test_missing_frame_confirmation():
+    counter = BidirectionalCounter(
+        (0, 100),
+        (500, 100),
+        tolerance=10,
+        confirmation_frames=3
+    )
+
+    counter.update(1, (250, 70), 1)
+    counter.update(1, (250, 130), 2)
+    counter.update(1, (250, 130), 5)
+
+    assert counter.in_count == 0
+
+
+# 18. Test position smoothing
+def test_position_smoothing():
+    counter = BidirectionalCounter(
+        (0, 100),
+        (500, 100),
+        tolerance=10,
+        smoothing_alpha=0.4
+    )
+
+    counter.update(1, (250, 70), 1)
+    counter.update(1, (250, 130), 2)
+
+    assert counter.in_count == 0
+
+========== configs/botsort_custom.yaml ==========
+
+tracker_type: botsort
+
+track_high_thresh: 0.25
+track_low_thresh: 0.10
+new_track_thresh: 0.30
+
+track_buffer: 45
+match_thresh: 0.80
+
+fuse_score: True
+
+gmc_method: none
+
+proximity_thresh: 0.50
+appearance_thresh: 0.80
+
+with_reid: False
+model: auto
