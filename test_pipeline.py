@@ -10,8 +10,7 @@ from src.video_processor import VideoProcessor
 # VIDEO CONFIGURATION
 # ==========================================
 
-VIDEO_PATH = Path("videos/test3.mp4")
-
+VIDEO_PATH = Path("videos/test3_accuracy.mp4")
 OUTPUT_PATH = Path(
     f"outputs/{VIDEO_PATH.stem}_annotated.mp4"
 )
