@@ -25,29 +25,29 @@ class PersonTracker(PersonDetector):
 
     def track(self, frame):
 
-        result = self.model.track(
+        results = self.model.track(
             source=frame,
             persist=True,
-            tracker=self.tracker_config,
             classes=[0],
             conf=self.confidence,
             iou=0.65,
             imgsz=self.image_size,
+            tracker=self.tracker_config,
             device=self.device,
             verbose=False
         )[0]
 
-        tracks = []
+        people = []
 
-        if result.boxes is None:
-            return tracks
+        if results.boxes is None:
+            return people
 
-        if result.boxes.id is None:
-            return tracks
+        if results.boxes.id is None:
+            return people
 
-        boxes = result.boxes.xyxy.cpu().numpy()
-        ids = result.boxes.id.int().cpu().tolist()
-        scores = result.boxes.conf.cpu().tolist()
+        boxes = results.boxes.xyxy.cpu().numpy()
+        ids = results.boxes.id.int().cpu().tolist()
+        scores = results.boxes.conf.cpu().tolist()
 
         for box, track_id, score in zip(
             boxes, ids, scores
@@ -58,16 +58,12 @@ class PersonTracker(PersonDetector):
             center_x = (x1 + x2) // 2
             center_y = (y1 + y2) // 2
 
-            tracks.append({
+            people.append({
                 "track_id": track_id,
-
                 "bbox": (x1, y1, x2, y2),
-
                 "confidence": float(score),
-
                 "center": (center_x, center_y),
-
                 "foot_point": (center_x, y2)
             })
 
-        return tracks
+        return people
