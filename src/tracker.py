@@ -1,4 +1,5 @@
 from pathlib import Path
+
 from src.detector import PersonDetector
 
 
@@ -7,8 +8,8 @@ class PersonTracker(PersonDetector):
     def __init__(
         self,
         model_path="yolo11n.pt",
-        confidence=0.25,
-        image_size=640
+        confidence=0.10,
+        image_size=960
     ):
 
         super().__init__(
@@ -17,7 +18,7 @@ class PersonTracker(PersonDetector):
             image_size=image_size
         )
 
-        self.tracker_config = str(
+        self.tracker_config = (
             Path(__file__).resolve().parent.parent
             / "configs"
             / "botsort_custom.yaml"
@@ -26,44 +27,76 @@ class PersonTracker(PersonDetector):
     def track(self, frame):
 
         results = self.model.track(
+
             source=frame,
+
             persist=True,
+
+            tracker=str(self.tracker_config),
+
             classes=[0],
+
             conf=self.confidence,
+
             iou=0.65,
+
             imgsz=self.image_size,
-            tracker=self.tracker_config,
+
             device=self.device,
+
             verbose=False
-        )[0]
+
+        )
 
         people = []
 
-        if results.boxes is None:
+        if not results:
             return people
 
-        if results.boxes.id is None:
+        result = results[0]
+
+        boxes = result.boxes
+
+        if boxes is None or boxes.id is None:
             return people
 
-        boxes = results.boxes.xyxy.cpu().numpy()
-        ids = results.boxes.id.int().cpu().tolist()
-        scores = results.boxes.conf.cpu().tolist()
+        coordinates = boxes.xyxy.cpu().numpy()
 
-        for box, track_id, score in zip(
-            boxes, ids, scores
+        track_ids = boxes.id.int().cpu().tolist()
+
+        confidences = boxes.conf.cpu().tolist()
+
+        for bbox, track_id, confidence in zip(
+            coordinates,
+            track_ids,
+            confidences
         ):
 
-            x1, y1, x2, y2 = map(int, box)
+            x1, y1, x2, y2 = map(int, bbox)
 
             center_x = (x1 + x2) // 2
+
             center_y = (y1 + y2) // 2
 
             people.append({
-                "track_id": track_id,
+
+                "track_id": int(track_id),
+
                 "bbox": (x1, y1, x2, y2),
-                "confidence": float(score),
-                "center": (center_x, center_y),
-                "foot_point": (center_x, y2)
+
+                "confidence": float(confidence),
+
+                "center": (
+                    center_x,
+                    center_y
+                ),
+
+                "foot_point": (
+                    center_x,
+                    y2
+                )
+
             })
 
         return people
+

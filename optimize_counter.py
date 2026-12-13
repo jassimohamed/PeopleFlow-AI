@@ -10,20 +10,47 @@ from src.trajectory import TrajectoryStabilizer
 from replay_trajectories import load_trajectories
 
 
+# ==========================================
+# VIDEO CONFIGURATION
+# ==========================================
+
 TRAJECTORY_PATH = Path(
-    "outputs/test3_accuracy_annotated_trajectory.csv"
+    "outputs/test1_baseline_annotated_trajectory.csv"
 )
 
 EXPECTED_EVENTS_PATH = Path(
-    "outputs/test3_accuracy_events.csv"
+    "outputs/test1_baseline_events.csv"
 )
 
 OUTPUT_PATH = Path(
-    "outputs/counter_optimization_results.csv"
+    "outputs/test1_optimization_results.csv"
+)
+
+VIDEO_WIDTH = 1280
+VIDEO_HEIGHT = 720
+VIDEO_FPS = 29.346
+
+LINE_START = (0, 449)
+LINE_END = (1279, 449)
+
+ENTRY_DIRECTION = "positive_to_negative"
+
+EDGE_MARGIN = max(
+    10,
+    round(VIDEO_WIDTH * 0.04)
+)
+
+MAX_JUMP = max(
+    20,
+    VIDEO_HEIGHT * 0.065 * 25 / VIDEO_FPS
 )
 
 TIMESTAMP_TOLERANCE = 0.40
 
+
+# ==========================================
+# LOAD REFERENCE EVENTS
+# ==========================================
 
 def load_expected_events():
 
@@ -40,11 +67,16 @@ def load_expected_events():
             events.append({
                 "track_id": int(row["track_id"]),
                 "direction": row["direction"],
+                "frame": int(row["frame"]),
                 "timestamp": float(row["timestamp"])
             })
 
     return events
 
+
+# ==========================================
+# EVALUATE EVENT AGREEMENT
+# ==========================================
 
 def evaluate_events(expected, actual):
 
@@ -74,7 +106,10 @@ def evaluate_events(expected, actual):
             )
 
             if difference <= TIMESTAMP_TOLERANCE:
-                candidates.append((difference, index))
+
+                candidates.append(
+                    (difference, index)
+                )
 
         if candidates:
 
@@ -86,7 +121,6 @@ def evaluate_events(expected, actual):
             timing_error += difference
 
     false_positives = len(actual) - true_positives
-
     false_negatives = len(expected) - true_positives
 
     precision = (
@@ -108,14 +142,18 @@ def evaluate_events(expected, actual):
         "matched_events": true_positives,
         "extra_events": false_positives,
         "missed_events": false_negatives,
-        "precision": round(precision * 100, 2),
-        "recall": round(recall * 100, 2),
-        "f1_score": round(f1 * 100, 2),
+        "reference_precision": round(precision * 100, 2),
+        "reference_recall": round(recall * 100, 2),
+        "reference_f1": round(f1 * 100, 2),
         "mean_timing_error": round(
             timing_error / true_positives, 4
         ) if true_positives else None
     }
 
+
+# ==========================================
+# REPLAY COUNTING CONFIGURATION
+# ==========================================
 
 def run_configuration(
     frames,
@@ -127,9 +165,9 @@ def run_configuration(
 ):
 
     counter = BidirectionalCounter(
-        line_start=(0, 449),
-        line_end=(1279, 449),
-        entry_direction="positive_to_negative",
+        line_start=LINE_START,
+        line_end=LINE_END,
+        entry_direction=ENTRY_DIRECTION,
         tolerance=tolerance,
         max_missing_frames=60,
         confirmation_frames=confirmation_frames,
@@ -138,22 +176,33 @@ def run_configuration(
         initial_confirmation_frames=(
             initial_confirmation_frames
         ),
-        frame_width=1280,
-        edge_margin=51,
+        frame_width=VIDEO_WIDTH,
+        edge_margin=EDGE_MARGIN,
         edge_confirmation_frames=5,
         stability_margin=0
     )
 
     stabilizer = TrajectoryStabilizer(
         history_size=history_size,
-        max_jump=46.8,
+        max_jump=MAX_JUMP,
         max_missing_frames=60,
         recovery_frames=3
     )
 
-    for frame_index in sorted(frames):
+    # Process every frame, including empty frames
 
-        for person in frames[frame_index]:
+    for frame_index in range(
+        1,
+        max(frames, default=0) + 1
+    ):
+
+        timestamp = (
+            frame_index - 1
+        ) / VIDEO_FPS
+
+        people = frames.get(frame_index, [])
+
+        for person in people:
 
             track_id = person["track_id"]
 
@@ -169,12 +218,14 @@ def run_configuration(
                     track_id=track_id,
                     point=filtered_point,
                     frame_index=frame_index,
-                    timestamp=person["timestamp"]
+                    timestamp=timestamp
                 )
 
             else:
 
-                state = stabilizer.states.get(track_id)
+                state = stabilizer.states.get(
+                    track_id
+                )
 
                 if (
                     state is not None
@@ -186,9 +237,10 @@ def run_configuration(
                         None
                     )
 
-        stabilizer.cleanup(frame_index)
+        # Same cleanup order as production
 
         counter.cleanup(frame_index)
+        stabilizer.cleanup(frame_index)
 
     return (
         counter.get_counts(),
@@ -197,35 +249,142 @@ def run_configuration(
     )
 
 
+# ==========================================
+# VERIFY BASELINE
+# ==========================================
+
+def event_signature(events):
+
+    return [
+        (
+            event["track_id"],
+            event["direction"],
+            event["frame"]
+        )
+        for event in events
+    ]
+
+
+def verify_baseline(frames, expected):
+
+    counts, events, rejected = run_configuration(
+        frames,
+        history_size=5,
+        confirmation_frames=3,
+        initial_confirmation_frames=3,
+        smoothing_alpha=0.85,
+        tolerance=21
+    )
+
+    expected_in = sum(
+        event["direction"] == "IN"
+        for event in expected
+    )
+
+    expected_out = sum(
+        event["direction"] == "OUT"
+        for event in expected
+    )
+
+    print("\n========== BASELINE VERIFICATION ==========")
+
+    print("Expected IN:", expected_in)
+    print("Expected OUT:", expected_out)
+
+    print("Replay IN:", counts["in"])
+    print("Replay OUT:", counts["out"])
+
+    print("Expected rejected positions: 136")
+    print("Replay rejected positions:", rejected)
+
+    exact_match = (
+        event_signature(expected)
+        == event_signature(events)
+        and rejected == 136
+    )
+
+    print("Exact baseline match:", exact_match)
+
+    print("\nReplay events:")
+
+    for event in events:
+
+        print(
+            f"ID={event['track_id']} "
+            f"{event['direction']} "
+            f"Frame={event['frame']} "
+            f"Time={event['timestamp']}"
+        )
+
+    if not exact_match:
+
+        print(
+            "\nWARNING: Replay does not exactly "
+            "match production."
+        )
+
+        print(
+            "Optimization stopped to prevent "
+            "misleading results."
+        )
+
+    return exact_match
+
+
+# ==========================================
+# MAIN OPTIMIZATION
+# ==========================================
+
 def main():
 
     start_time = time.perf_counter()
 
-    print("Loading saved trajectory data...")
+    print("PeopleFlow AI - Counter Optimization")
 
-    frames = load_trajectories(TRAJECTORY_PATH)
+    print("Trajectory file:", TRAJECTORY_PATH)
+
+    print("Video FPS:", VIDEO_FPS)
+
+    print("Maximum position jump:", round(MAX_JUMP, 4))
+
+    print("Edge margin:", EDGE_MARGIN)
+
+    print("Boundary:", LINE_START, "->", LINE_END)
+
+    frames = load_trajectories(
+        TRAJECTORY_PATH
+    )
 
     expected = load_expected_events()
 
-    print("Reference crossing events:", len(expected))
+    print("Frames with detections:", len(frames))
+
+    # Do not optimize until baseline is verified
+
+    if not verify_baseline(frames, expected):
+
+        return
+
+    print("\n========== RUNNING EXPERIMENTS ==========")
 
     configurations = list(product(
-        [3, 5],          # History size
-        [2, 3],          # Crossing confirmation
-        [2, 3],          # Initial confirmation
-        [0.85, 1.0],     # Smoothing alpha
-        [15, 18, 21]     # Effective tolerance
+        [3, 5, 7],          # History size
+        [3, 5, 7, 9],       # Crossing confirmation
+        [3],                # Initial confirmation
+        [0.85],             # Smoothing alpha
+        [15, 21, 25, 30]    # Effective tolerance
     ))
+
+    results = []
 
     print(
         "Total configurations:",
         len(configurations)
     )
 
-    results = []
-
     for index, config in enumerate(
-        configurations, start=1
+        configurations,
+        start=1
     ):
 
         (
@@ -263,29 +422,20 @@ def main():
             "out": counts["out"],
             "total": counts["total"],
             "rejected_positions": rejected,
-            **evaluation
+            **evaluation,
+            "events": json.dumps(events)
         }
 
         results.append(result)
 
         print(
             f"[{index}/{len(configurations)}] "
+            f"History={history_size} "
+            f"Confirm={confirmation_frames} "
+            f"Tolerance={tolerance} "
             f"IN={counts['in']} "
-            f"OUT={counts['out']} "
-            f"F1={evaluation['f1_score']}%"
+            f"OUT={counts['out']}"
         )
-
-    # Rank by event agreement, then timing agreement.
-    results.sort(
-        key=lambda result: (
-            -result["f1_score"],
-            result["extra_events"],
-            result["missed_events"],
-            result["mean_timing_error"]
-            if result["mean_timing_error"] is not None
-            else float("inf")
-        )
-    )
 
     OUTPUT_PATH.parent.mkdir(
         parents=True,
@@ -307,10 +457,40 @@ def main():
         writer.writeheader()
         writer.writerows(results)
 
-    perfect_matches = [
+    # Find configurations with expected OUT count
+
+    candidates = [
         result for result in results
-        if result["f1_score"] == 100
+        if result["out"] == 2
     ]
+
+    print("\n========== CANDIDATE CONFIGURATIONS ==========")
+
+    print(
+        "Configurations with 2 OUT:",
+        len(candidates)
+    )
+
+    for result in candidates:
+
+        print(
+            f"\nConfiguration {result['configuration']}: "
+            f"History={result['history_size']} "
+            f"Confirm={result['confirmation_frames']} "
+            f"Tolerance={result['tolerance']} "
+            f"IN={result['in']} "
+            f"OUT={result['out']}"
+        )
+
+        events = json.loads(result["events"])
+
+        for event in events:
+
+            print(
+                f"  ID={event['track_id']} "
+                f"{event['direction']} "
+                f"Time={event['timestamp']}"
+            )
 
     print("\n========== OPTIMIZATION SUMMARY ==========")
 
@@ -320,22 +500,22 @@ def main():
     )
 
     print(
-        "Perfect reference matches:",
-        len(perfect_matches)
-    )
-
-    print(
         "Execution time:",
         round(time.perf_counter() - start_time, 2),
         "seconds"
     )
 
-    print("\n========== TOP 10 CONFIGURATIONS ==========")
+    print("Full report saved:", OUTPUT_PATH)
 
-    print(json.dumps(results[:10], indent=4))
+    print(
+        "\nReference agreement is not actual accuracy."
+    )
 
-    print("\nFull report saved:", OUTPUT_PATH)
+    print(
+        "Candidate crossings require visual verification."
+    )
 
 
 if __name__ == "__main__":
+
     main()
